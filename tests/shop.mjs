@@ -1,0 +1,64 @@
+// Playwright test for the Ink currency and gun shop.
+import { createRequire } from 'node:module';
+import { createServer } from 'vite';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const require = createRequire(import.meta.url);
+let chromium;
+try { ({ chromium } = await import('playwright')); } catch { ({ chromium } = require('playwright')); }
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const out = path.join(root, 'tests', 'screenshots');
+const server = await createServer({ root, server: { port: 5198 }, logLevel: 'error' });
+await server.listen();
+const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+const errors = [];
+page.on('pageerror', (e) => errors.push(e.message));
+const assert = (c, m) => { if (!c) { console.log('FAIL', m); process.exitCode = 1; } else console.log('ok  ', m); };
+await page.goto('http://localhost:5198/');
+await page.waitForFunction(() => window.__stickman, null, { timeout: 60000 });
+
+assert(await page.evaluate(() => window.__stickman.Profile.ink) === 0, 'starts with 0 Ink');
+const owned = await page.evaluate(() => window.__stickman.Profile.data.owned.join(','));
+assert(owned === 'pistol,rifle,smg,shotgun', `starter guns: ${owned}`);
+await page.click('[data-go=play]');
+assert(await page.evaluate(() => document.querySelector('select[data-key=primary] option[value=railgun]').disabled), 'railgun locked in loadout');
+await page.click('.screen.active [data-go=home]');
+
+const playAndWin = async (difficulty, win) => {
+  await page.evaluate(({ difficulty }) => window.__stickman.startMatch({ mapId: 'toybox', team: 'blue', primary: 'rifle', secondary: 'pistol', allies: 1, enemies: 1, difficulty, scoreLimit: 10, timeLimit: 600 }), { difficulty });
+  await page.waitForTimeout(500);
+  await page.evaluate(({ win }) => { const g = window.__stickman.game; g.player.kills = 4; g.match.finish(win ? g.playerTeam : (g.playerTeam === 'blue' ? 'red' : 'blue')); }, { win });
+  await page.waitForTimeout(300);
+};
+await playAndWin('normal', false);
+assert(await page.evaluate(() => window.__stickman.Profile.ink) === 0, 'loss pays nothing');
+await playAndWin('normal', true);
+assert(await page.evaluate(() => window.__stickman.Profile.ink) === 170, 'win pays 150 + 4 kills x 5 = 170');
+await page.screenshot({ path: path.join(out, 'shop-1-victory.png') });
+await page.click('#btnAgain');
+await page.waitForTimeout(300);
+await playAndWin('hard', true);
+assert(await page.evaluate(() => window.__stickman.Profile.ink) === 425, 'hard win pays 255 (total 425)');
+await page.click('#btnMenu');
+await page.click('[data-go=armory]');
+await page.click('[data-gun=railgun]');
+assert(await page.isDisabled('#btnEquip'), 'cannot afford railgun');
+await page.click('[data-gun=sniper]');
+await page.waitForTimeout(300);
+await page.screenshot({ path: path.join(out, 'shop-2-before-buy.png') });
+assert(await page.isDisabled('#btnEquip'), 'cannot buy sniper (450) with 425');
+await page.click('[data-gun=dmr]');
+await page.click('#btnEquip');
+await page.waitForTimeout(300);
+const after2 = await page.evaluate(() => ({ ink: window.__stickman.Profile.ink, owns: window.__stickman.Profile.owns('dmr'), eq: window.__stickman.menu.setup.primary }));
+assert(after2.owns && after2.ink === 75 && after2.eq === 'dmr', `bought + equipped DMR, 75 left (${JSON.stringify(after2)})`);
+await page.screenshot({ path: path.join(out, 'shop-3-after-buy.png') });
+await page.reload();
+await page.waitForFunction(() => window.__stickman, null, { timeout: 60000 });
+const persisted = await page.evaluate(() => ({ ink: window.__stickman.Profile.ink, owns: window.__stickman.Profile.owns('dmr') }));
+assert(persisted.ink === 75 && persisted.owns, 'progress survives reload');
+await page.screenshot({ path: path.join(out, 'shop-4-home.png') });
+assert(errors.length === 0, `no page errors ${errors.join(' | ')}`);
+await browser.close();
+await server.close();
